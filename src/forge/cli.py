@@ -4,6 +4,8 @@ from rich.console import Console
 from rich.table import Table
 from forge.core.config import load_agent_routing, settings
 from rich.panel import Panel
+from forge.agents.pm import ProjectManagerAgent
+from forge.llm.gateway import ModelGateway
 
 app = typer.Typer(
     name="forge",
@@ -68,5 +70,37 @@ def init_project(objective: str) -> None:
             border_style="cyan",
         )
     )
+
+@app.command()
+def plan(objective: str) -> None:
+    """Run the Project Manager Agent to decompose an objective into an execution plan."""
+    gateway = ModelGateway()
+    pm = ProjectManagerAgent(gateway=gateway)
+
+    with console.status(f"[bold cyan]PM Agent ({pm.model_cfg.model_name}) analyzing objective...[/bold cyan]"):
+        project_plan = pm.run(objective)
+
+    console.print(
+        Panel(
+            f"[bold]{project_plan.project_name}[/bold]\n{project_plan.summary}",
+            title="Generated Engineering Blueprint",
+            border_style="green",
+        )
+    )
+
+    table = Table(title="Decomposed Engineering Tasks")
+    table.add_column("ID", style="cyan", no_wrap=True)
+    table.add_column("Role", style="magenta")
+    table.add_column("Priority", style="yellow")
+    table.add_column("Depends On", style="dim")
+    table.add_column("Title", style="white")
+
+    for task in project_plan.tasks:
+        deps = ", ".join(task.dependencies) if task.dependencies else "-"
+        table.add_row(task.task_id, task.assigned_role.upper(), task.priority, deps, task.title)
+
+    console.print(table)
+    last_call = gateway.call_history[-1]
+    console.print(f"[dim]Completed via {last_call.provider}/{last_call.model} in {last_call.latency_ms} ms[/dim]")
 if __name__ == "__main__":
     app()
