@@ -1,10 +1,11 @@
-import sys
+﻿import sys
 import typer
 from rich.console import Console
-from rich.table import Table
-from forge.core.config import load_agent_routing, settings
 from rich.panel import Panel
+from rich.table import Table
 from forge.agents.pm import ProjectManagerAgent
+from forge.core.config import load_agent_routing, settings
+from forge.graph.workflow import build_planning_graph
 from forge.llm.gateway import ModelGateway
 
 app = typer.Typer(
@@ -56,6 +57,7 @@ def routing() -> None:
 
     console.print(table)
 
+
 @app.command()
 def init_project(objective: str) -> None:
     """Initialize a new engineering workflow with a validated objective."""
@@ -70,6 +72,7 @@ def init_project(objective: str) -> None:
             border_style="cyan",
         )
     )
+
 
 @app.command()
 def plan(objective: str) -> None:
@@ -102,5 +105,61 @@ def plan(objective: str) -> None:
     console.print(table)
     last_call = gateway.call_history[-1]
     console.print(f"[dim]Completed via {last_call.provider}/{last_call.model} in {last_call.latency_ms} ms[/dim]")
+
+
+@app.command()
+def design(objective: str) -> None:
+    """Run the LangGraph multi-agent pipeline (PM -> Architect) to generate a system blueprint."""
+    gateway = ModelGateway()
+    graph = build_planning_graph(gateway=gateway)
+
+    initial_state = {
+        "objective": objective,
+        "project_plan": None,
+        "architecture": None,
+        "current_step": "pm",
+    }
+
+    with console.status("[bold cyan]Running LangGraph workflow: PM Agent -> Architect Agent...[/bold cyan]"):
+        final_state = graph.invoke(initial_state)
+
+    project_plan = final_state["project_plan"]
+    arch = final_state["architecture"]
+
+    console.print(
+        Panel(
+            f"[bold]{project_plan.project_name}[/bold]\n{arch.system_overview}",
+            title="Phase 3 Multi-Agent System Architecture",
+            border_style="green",
+        )
+    )
+
+    files_table = Table(title=f"Target Directory Structure ({len(project_plan.tasks)} PM Tasks Mapped)")
+    files_table.add_column("File Path", style="cyan", no_wrap=True)
+    files_table.add_column("Purpose", style="white")
+    files_table.add_column("Key Components", style="dim")
+
+    for spec in arch.directory_structure:
+        components = ", ".join(spec.key_components) if spec.key_components else "-"
+        files_table.add_row(spec.path, spec.purpose, components)
+
+    console.print(files_table)
+
+    if arch.api_endpoints:
+        api_table = Table(title="API Contract")
+        api_table.add_column("Method", style="magenta", no_wrap=True)
+        api_table.add_column("Path", style="cyan")
+        api_table.add_column("Description", style="white")
+        for ep in arch.api_endpoints:
+            api_table.add_row(ep.method.upper(), ep.path, ep.description)
+        console.print(api_table)
+
+    total_ms = round(sum(c.latency_ms for c in gateway.call_history), 2)
+    console.print(
+        f"[dim]Completed {len(gateway.call_history)} agent hops in {total_ms} ms "
+        f"| Packages: {', '.join(arch.dependencies)}[/dim]"
+    )
+
+
 if __name__ == "__main__":
     app()

@@ -7,3 +7,4 @@ dist/
 build/
 .forge_data/
 .pytest_cache/
+workspace/
