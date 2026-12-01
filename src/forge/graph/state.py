@@ -10,9 +10,18 @@ class ForgeState(TypedDict):
     architecture: Optional[SystemArchitecture]
     workspace_path: Optional[str]
     generated_files: list[str]
+    env_ready: bool
+    env_python: Optional[str]
+    env_output: str
+    installed_packages: list[str]
     qa_passed: bool
     qa_output: str
     qa_diagnosis: Optional[str]
+    static_gate_enabled: bool
+    static_passed: bool
+    static_output: str
+    ruff_issue_count: int
+    bandit_issue_count: int
     files_to_fix: list[FileFixInstruction]
     retry_count: int
     max_retries: int
