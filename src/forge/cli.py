@@ -5,7 +5,7 @@ from rich.panel import Panel
 from rich.table import Table
 from forge.agents.pm import ProjectManagerAgent
 from forge.core.config import load_agent_routing, settings
-from forge.graph.workflow import build_planning_graph
+from forge.graph.workflow import build_engineering_graph, build_planning_graph
 from forge.llm.gateway import ModelGateway
 
 app = typer.Typer(
@@ -14,6 +14,23 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+
+
+def _initial_state(objective: str, max_retries: int = 2) -> dict:
+    return {
+        "objective": objective,
+        "project_plan": None,
+        "architecture": None,
+        "workspace_path": None,
+        "generated_files": [],
+        "qa_passed": False,
+        "qa_output": "",
+        "qa_diagnosis": None,
+        "files_to_fix": [],
+        "retry_count": 0,
+        "max_retries": max_retries,
+        "current_step": "pm",
+    }
 
 
 @app.command()
@@ -113,15 +130,8 @@ def design(objective: str) -> None:
     gateway = ModelGateway()
     graph = build_planning_graph(gateway=gateway)
 
-    initial_state = {
-        "objective": objective,
-        "project_plan": None,
-        "architecture": None,
-        "current_step": "pm",
-    }
-
     with console.status("[bold cyan]Running LangGraph workflow: PM Agent -> Architect Agent...[/bold cyan]"):
-        final_state = graph.invoke(initial_state)
+        final_state = graph.invoke(_initial_state(objective))
 
     project_plan = final_state["project_plan"]
     arch = final_state["architecture"]
@@ -158,6 +168,63 @@ def design(objective: str) -> None:
     console.print(
         f"[dim]Completed {len(gateway.call_history)} agent hops in {total_ms} ms "
         f"| Packages: {', '.join(arch.dependencies)}[/dim]"
+    )
+
+
+@app.command()
+def build(
+    objective: str,
+    max_retries: int = typer.Option(2, "--max-retries", "-r", min=0, max=5, help="Max QA self-healing repair cycles."),
+) -> None:
+    """Run PM -> Architect -> Developer -> QA (self-healing) and write verified code to workspace/."""
+    gateway = ModelGateway()
+
+    with console.status("[bold cyan]Initializing Aegis-Forge self-healing build pipeline...[/bold cyan]") as status:
+        graph = build_engineering_graph(
+            gateway=gateway,
+            on_progress=lambda msg: status.update(f"[bold cyan]{msg}[/bold cyan]"),
+        )
+        final_state = graph.invoke(_initial_state(objective, max_retries=max_retries))
+
+    project_plan = final_state["project_plan"]
+    workspace_path = final_state["workspace_path"]
+    generated_files = final_state["generated_files"]
+    qa_passed = final_state["qa_passed"]
+    retries = final_state["retry_count"]
+
+    qa_badge = "[bold green]PASSED[/bold green]" if qa_passed else "[bold red]FAILED[/bold red]"
+    border = "green" if qa_passed else "red"
+
+    console.print(
+        Panel(
+            f"[bold]Project:[/bold] {project_plan.project_name}\n"
+            f"[bold]Workspace:[/bold] {workspace_path}\n"
+            f"[bold]Files Written:[/bold] {len(generated_files)}\n"
+            f"[bold]QA Verification:[/bold] {qa_badge} (Repair Cycles Used: {retries}/{max_retries})",
+            title="Phase 5 Autonomous Build & Self-Healing QA",
+            border_style=border,
+        )
+    )
+
+    table = Table(title="Generated Workspace Files")
+    table.add_column("#", style="dim", justify="right")
+    table.add_column("Relative Path", style="cyan")
+    for idx, path in enumerate(generated_files, start=1):
+        table.add_row(str(idx), path)
+    console.print(table)
+
+    if final_state.get("qa_output"):
+        console.print(
+            Panel(
+                final_state["qa_output"],
+                title="Pytest Verification Output",
+                border_style=border,
+            )
+        )
+
+    total_ms = round(sum(c.latency_ms for c in gateway.call_history), 2)
+    console.print(
+        f"[dim]Completed {len(gateway.call_history)} LLM calls in {total_ms} ms[/dim]"
     )
 
 
