@@ -1,13 +1,18 @@
 ﻿import os
 import re
 import time
-from typing import Type, TypeVar
+from typing import Any, Type, TypeVar
 import instructor
 import litellm
 from instructor.exceptions import InstructorRetryException
 from pydantic import BaseModel
 from tenacity import RetryCallState, retry, retry_if_exception, stop_after_attempt
 from forge.core.config import AgentModelConfig, settings
+
+try:
+    from instructor.exceptions import IncompleteOutputException
+except ImportError:  # pragma: no cover
+    IncompleteOutputException = InstructorRetryException  # type: ignore[misc,assignment]
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -17,7 +22,7 @@ litellm.drop_params = True
 
 
 def _is_retryable(exc: BaseException) -> bool:
-    """Retry transient network/rate-limit errors and recoverable JSON parse failures."""
+    """Retry transient network/rate-limit errors, truncated outputs, and JSON parse failures."""
     if isinstance(
         exc,
         (
@@ -25,6 +30,7 @@ def _is_retryable(exc: BaseException) -> bool:
             litellm.ServiceUnavailableError,
             litellm.APIConnectionError,
             litellm.Timeout,
+            IncompleteOutputException,
         ),
     ):
         return True
@@ -68,12 +74,53 @@ def _wait_strategy(retry_state: RetryCallState) -> float:
     return min(30.0, float(2 ** (attempt + 1)))
 
 
+def _extract_usage_and_cost(model_id: str, raw_response: Any) -> tuple[int, int, int, float]:
+    """Extract (prompt_tokens, completion_tokens, total_tokens, cost_usd) safely."""
+    usage = getattr(raw_response, "usage", None)
+    if usage is None and isinstance(raw_response, dict):
+        usage = raw_response.get("usage")
+
+    def _get_int(obj: Any, key: str) -> int:
+        if obj is None:
+            return 0
+        val = obj.get(key) if isinstance(obj, dict) else getattr(obj, key, 0)
+        return int(val or 0)
+
+    prompt_tokens = _get_int(usage, "prompt_tokens")
+    completion_tokens = _get_int(usage, "completion_tokens")
+    total_tokens = _get_int(usage, "total_tokens") or (prompt_tokens + completion_tokens)
+
+    cost_usd = 0.0
+    if not model_id.startswith("ollama"):
+        try:
+            cost_usd = float(litellm.completion_cost(completion_response=raw_response) or 0.0)
+        except Exception:
+            cost_usd = 0.0
+
+        if cost_usd == 0.0 and (prompt_tokens > 0 or completion_tokens > 0):
+            try:
+                p_cost, c_cost = litellm.cost_per_token(
+                    model=model_id,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                )
+                cost_usd = float(p_cost + c_cost)
+            except Exception:
+                cost_usd = 0.0
+
+    return prompt_tokens, completion_tokens, total_tokens, cost_usd
+
+
 class LLMCallMetrics(BaseModel):
     """Telemetry captured on every single LLM invocation."""
     agent_role: str
     provider: str
     model: str
     latency_ms: float
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cost_usd: float = 0.0
 
 
 class ModelGateway:
@@ -103,6 +150,63 @@ class ModelGateway:
             return f"ollama_chat/{cfg.model_name}"
         raise ValueError(f"Unsupported provider: {cfg.provider}")
 
+    def _record_metrics(
+        self,
+        agent_role: str,
+        model_cfg: AgentModelConfig,
+        model_id: str,
+        start_time: float,
+        raw_response: Any,
+    ) -> None:
+        elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+        prompt_t, completion_t, total_t, cost_usd = _extract_usage_and_cost(model_id, raw_response)
+        self.call_history.append(
+            LLMCallMetrics(
+                agent_role=agent_role,
+                provider=model_cfg.provider,
+                model=model_cfg.model_name,
+                latency_ms=elapsed_ms,
+                prompt_tokens=prompt_t,
+                completion_tokens=completion_t,
+                total_tokens=total_t,
+                cost_usd=cost_usd,
+            )
+        )
+
+    def telemetry_summary(self) -> dict[str, Any]:
+        """Aggregates calls, tokens, latency, and estimated USD cost overall and per agent role."""
+        by_role: dict[str, dict[str, Any]] = {}
+        for m in self.call_history:
+            bucket = by_role.setdefault(
+                m.agent_role,
+                {
+                    "provider": m.provider,
+                    "model": m.model,
+                    "calls": 0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "latency_ms": 0.0,
+                    "cost_usd": 0.0,
+                },
+            )
+            bucket["calls"] += 1
+            bucket["prompt_tokens"] += m.prompt_tokens
+            bucket["completion_tokens"] += m.completion_tokens
+            bucket["total_tokens"] += m.total_tokens
+            bucket["latency_ms"] = round(bucket["latency_ms"] + m.latency_ms, 2)
+            bucket["cost_usd"] += m.cost_usd
+
+        return {
+            "total_calls": len(self.call_history),
+            "total_prompt_tokens": sum(m.prompt_tokens for m in self.call_history),
+            "total_completion_tokens": sum(m.completion_tokens for m in self.call_history),
+            "total_tokens": sum(m.total_tokens for m in self.call_history),
+            "total_latency_ms": round(sum(m.latency_ms for m in self.call_history), 2),
+            "total_cost_usd": sum(m.cost_usd for m in self.call_history),
+            "by_role": by_role,
+        }
+
     @retry(
         stop=stop_after_attempt(6),
         wait=_wait_strategy,
@@ -121,7 +225,7 @@ class ModelGateway:
         model_id = self._format_model_id(model_cfg)
         start = time.perf_counter()
 
-        result: T = self.client.chat.completions.create(
+        result, raw_response = self.client.chat.completions.create_with_completion(
             model=model_id,
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -129,18 +233,11 @@ class ModelGateway:
             ],
             response_model=response_schema,
             temperature=model_cfg.temperature,
+            max_tokens=8192,
             max_retries=2,
         )
 
-        elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
-        self.call_history.append(
-            LLMCallMetrics(
-                agent_role=agent_role,
-                provider=model_cfg.provider,
-                model=model_cfg.model_name,
-                latency_ms=elapsed_ms,
-            )
-        )
+        self._record_metrics(agent_role, model_cfg, model_id, start, raw_response)
         return result
 
     @retry(
@@ -167,15 +264,8 @@ class ModelGateway:
                 {"role": "user", "content": user_prompt},
             ],
             temperature=model_cfg.temperature,
+            max_tokens=8192,
         )
 
-        elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
-        self.call_history.append(
-            LLMCallMetrics(
-                agent_role=agent_role,
-                provider=model_cfg.provider,
-                model=model_cfg.model_name,
-                latency_ms=elapsed_ms,
-            )
-        )
+        self._record_metrics(agent_role, model_cfg, model_id, start, response)
         return (response.choices[0].message.content or "").strip()
