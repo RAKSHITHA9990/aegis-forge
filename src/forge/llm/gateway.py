@@ -23,10 +23,15 @@ litellm.drop_params = True
 
 def _is_retryable(exc: BaseException) -> bool:
     """Retry transient network/rate-limit errors, truncated outputs, and JSON parse failures."""
+    if isinstance(exc, litellm.RateLimitError):
+        # Fail fast on daily TPD quota exhaustion so checkpointed benchmarks pause cleanly
+        if "tokens per day" in str(exc).lower():
+            return False
+        return True
     if isinstance(
         exc,
         (
-            litellm.RateLimitError,
+            litellm.InternalServerError,
             litellm.ServiceUnavailableError,
             litellm.APIConnectionError,
             litellm.Timeout,
@@ -41,6 +46,7 @@ def _is_retryable(exc: BaseException) -> bool:
             "invalid_api_key",
             "notfounderror",
             "context_length_exceeded",
+            "tokens per day",
         )
         return not any(marker in text for marker in non_retryable)
     return False
