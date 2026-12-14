@@ -1,0 +1,28 @@
+{
+  "configs": [
+    {
+      "ablation": "B0_single_shot",
+      "self_qa_pass_pct": 75.0,
+      "hidden_pass_pct": 50.0,
+      "lucky_pass_gap_pct": 25.0,
+      "avg_cost_usd": 0.006263,
+      "avg_tokens": 12377.0
+    },
+    {
+      "ablation": "B1_self_heal",
+      "self_qa_pass_pct": 75.0,
+      "hidden_pass_pct": 50.0,
+      "lucky_pass_gap_pct": 25.0,
+      "avg_cost_usd": 0.012267,
+      "avg_tokens": 26537.0
+    },
+    {
+      "ablation": "B2_aegis_verified",
+      "self_qa_pass_pct": 25.0,
+      "hidden_pass_pct": 50.0,
+      "lucky_pass_gap_pct": 0.0,
+      "avg_cost_usd": 0.016464,
+      "avg_tokens": 37659.8
+    }
+  ]
+}
