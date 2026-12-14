@@ -239,7 +239,7 @@ class ModelGateway:
             ],
             response_model=response_schema,
             temperature=model_cfg.temperature,
-            max_tokens=8192,
+            max_tokens=3500,
             max_retries=2,
         )
 
@@ -270,7 +270,7 @@ class ModelGateway:
                 {"role": "user", "content": user_prompt},
             ],
             temperature=model_cfg.temperature,
-            max_tokens=8192,
+            max_tokens=3500,
         )
 
         self._record_metrics(agent_role, model_cfg, model_id, start, response)
